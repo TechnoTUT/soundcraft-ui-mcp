@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable
 from typing import Annotated, Any, Literal
 
+import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from soundcraft_api.client import ApiError, AsyncClient, ChannelRef
+from soundcraft_api.core.converters import GEQ_FREQUENCIES, nearest_geq_band
 
 from .config import Settings
-from .controller import MixerController
-from .mixer import MixerClient, MixerNotReady
-from .paths import AddressError
-from .safety import SafetyError
 
 INSTRUCTIONS = """\
 Soundcraft Ui シリーズ (Ui12) のデジタルミキサーを操作する MCP サーバです。DJ イベントの本番中に使われます。
@@ -55,48 +53,49 @@ READ = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=Fal
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
 
-def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPServer:
-    mixer = mixer or MixerClient(settings.mixer_ip, tick_sec=settings.ramp_tick_sec)
-    ctl = MixerController(mixer, settings)
+def build_server(settings: Settings, api: AsyncClient | None = None) -> MCPServer:
+    """Build the MCP server. Every tool makes one call to soundcraft-api."""
+    api = api or AsyncClient(settings.api_url, settings.api_token)
+    mcp = MCPServer("soundcraft-ui", instructions=INSTRUCTIONS)
 
-    @asynccontextmanager
-    async def lifespan(_server: MCPServer) -> AsyncIterator[dict[str, Any]]:
-        await mixer.start()  # idempotent; one shared connection for every session
-        yield {}
-
-    mcp = MCPServer("soundcraft-ui", instructions=INSTRUCTIONS, lifespan=lifespan)
-
-    async def run(fn: Callable[[], Any], *, need_ready: bool = True) -> Any:
+    async def run(call: Awaitable[Any]) -> Any:
         try:
-            if need_ready:
-                await mixer.require_ready()
-            result = fn()
-            if isinstance(result, Awaitable):
-                result = await result
-            return result
-        except (AddressError, SafetyError, MixerNotReady, ValueError) as exc:
-            raise ToolError(str(exc)) from exc
+            return await call
+        except ApiError as exc:
+            raise ToolError(exc.message) from exc
+        except httpx.HTTPError as exc:
+            raise ToolError(f"soundcraft-api ({api.url}) に接続できません: {exc}") from exc
+
+    def channel_ref(channel_type: str, number: int | None) -> ChannelRef:
+        if channel_type == "master":
+            return "master"
+        if number is None:
+            raise ToolError(f"{channel_type} ではチャンネル番号 (channel) を指定してください")
+        return (channel_type, number)
+
+    def geq_target(target: str, aux: int | None) -> str:
+        if target == "master":
+            return "master"
+        if aux is None:
+            raise ToolError("target=aux では aux (AUX 番号) を指定してください")
+        return f"aux{aux}"
 
     # --- status ---------------------------------------------------------------
 
     @mcp.tool(annotations=READ)
     async def mixer_status() -> dict[str, Any]:
         """接続状態、機種、ファームウェア、進行中のフェード、安全設定を返す。"""
-        await mixer.start()
-        await mixer.wait_ready(3)
-        return ctl.status()
+        return await run(api.status())
 
     @mcp.tool(annotations=WRITE)
     async def mixer_reconnect() -> dict[str, Any]:
         """ミキサーへの WebSocket 接続を張り直す。"""
-        await mixer.reconnect()
-        await mixer.wait_ready(5)
-        return ctl.status()
+        return await run(api.reconnect())
 
     @mcp.tool(annotations=WRITE)
     async def stop_fades() -> dict[str, Any]:
         """進行中のフェード (ゆっくり上げ/下げ) を全て止め、その時点の値で固定する。"""
-        return await run(ctl.stop_fades, need_ready=False)
+        return await run(api.stop_fades())
 
     # --- overview -----------------------------------------------------------
 
@@ -104,12 +103,12 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
     async def get_mixer_overview() -> dict[str, Any]:
         """マスターと全チャンネル (input/line/player/fx/sub/aux) の名前・フェーダー dB・
         ミュート・ソロ・パン (-100=L〜+100=R)・ステレオリンクを一覧で返す。"""
-        return await run(ctl.overview)
+        return await run(api.overview())
 
     @mcp.tool(annotations=READ)
     async def get_channel(channel_type: ChannelTypeArg, channel: ChannelNumberArg = None) -> dict[str, Any]:
         """1チャンネルの詳細 (フェーダー、ミュート、各 AUX へのセンド、EQ、ダイナミクス) を返す。"""
-        return await run(lambda: ctl.channel_detail(ctl.channel(channel_type, channel)))
+        return await run(api.get_channel(channel_ref(channel_type, channel)))
 
     # --- mixing -------------------------------------------------------------
 
@@ -124,12 +123,8 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
     ) -> dict[str, Any]:
         """フェーダーを設定する (master / チャンネル / AUX マスター)。db か delta_db のどちらかを指定。
         上げる場合は自動でゆっくりフェードし、完了を待たずに返る。下げる場合は即時。"""
-
-        def op() -> dict[str, Any]:
-            target = db if db is None or db > -100 else float("-inf")
-            return ctl.set_fader(ctl.channel(channel_type, channel), target, delta_db, fade_ms, confirm)
-
-        return await run(op)
+        ch = channel_ref(channel_type, channel)
+        return await run(api.set_fader(ch, db, delta_db=delta_db, fade_ms=fade_ms, confirm=confirm))
 
     @mcp.tool(annotations=WRITE)
     async def set_mute(
@@ -141,7 +136,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
     ) -> dict[str, Any]:
         """チャンネルをミュート/解除する。ミュートは即時。解除は一旦フェーダーを絞ってから
         元のレベルまでゆっくり戻す (急に音が出ないように)。"""
-        return await run(lambda: ctl.set_mute(ctl.channel(channel_type, channel), muted))
+        return await run(api.set_mute((channel_type, channel), muted))
 
     @mcp.tool(annotations=WRITE)
     async def set_solo(
@@ -152,7 +147,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         solo: bool,
     ) -> dict[str, Any]:
         """チャンネルのソロ (ヘッドホンモニター) を切り替える。"""
-        return await run(lambda: ctl.set_solo(ctl.channel(channel_type, channel), solo))
+        return await run(api.set_solo((channel_type, channel), solo))
 
     @mcp.tool(annotations=WRITE)
     async def set_pan(
@@ -161,14 +156,14 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         pan: Annotated[float, Field(description="-100 (左) 〜 0 (中央) 〜 +100 (右)", ge=-100, le=100)] = 0,
     ) -> dict[str, Any]:
         """パンを設定する。"""
-        return await run(lambda: ctl.set_pan(ctl.channel(channel_type, channel), pan))
+        return await run(api.set_pan(channel_ref(channel_type, channel), pan))
 
     # --- AUX ----------------------------------------------------------------
 
     @mcp.tool(annotations=READ)
     async def get_aux_mix(bus: BusArg) -> dict[str, Any]:
         """AUX バス (モニター返し等) の内容: AUX マスターと、各ソースからのセンド量・ミュート・PRE/POST。"""
-        return await run(lambda: ctl.aux_mix(bus))
+        return await run(api.get_aux_mix(bus))
 
     @mcp.tool(annotations=WRITE)
     async def set_aux_send(
@@ -181,12 +176,8 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         confirm: ConfirmArg = False,
     ) -> dict[str, Any]:
         """ソースから AUX バスへのセンド量を設定する。上げる場合は自動でゆっくりフェード (ハウリング対策)。"""
-
-        def op() -> dict[str, Any]:
-            target = db if db is None or db > -100 else float("-inf")
-            return ctl.set_aux_send(bus, ctl.channel(source_type, source), target, delta_db, fade_ms, confirm)
-
-        return await run(op)
+        src = (source_type, source)
+        return await run(api.set_aux_send(bus, src, db, delta_db=delta_db, fade_ms=fade_ms, confirm=confirm))
 
     @mcp.tool(annotations=WRITE)
     async def set_aux_send_mute(
@@ -196,7 +187,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         muted: bool,
     ) -> dict[str, Any]:
         """AUX センドをミュート/解除する。解除はゆっくり元のレベルへ戻す。"""
-        return await run(lambda: ctl.set_aux_send_mute(bus, ctl.channel(source_type, source), muted))
+        return await run(api.set_aux_send_mute(bus, (source_type, source), muted))
 
     @mcp.tool(annotations=WRITE)
     async def set_aux_send_pan(
@@ -206,7 +197,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         pan: Annotated[float, Field(ge=-100, le=100)],
     ) -> dict[str, Any]:
         """ステレオリンクされた AUX へのセンドのパンを設定する (-100〜+100)。"""
-        return await run(lambda: ctl.set_aux_send_pan(bus, ctl.channel(source_type, source), pan))
+        return await run(api.set_aux_send_pan(bus, (source_type, source), pan))
 
     @mcp.tool(annotations=WRITE)
     async def set_aux_send_tap(
@@ -219,14 +210,14 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         ],
     ) -> dict[str, Any]:
         """AUX センドの取り出し位置 (PRE/POST, PRE PROC/POST PROC) を設定する。"""
-        return await run(lambda: ctl.set_aux_send_tap(bus, ctl.channel(source_type, source), mode))
+        return await run(api.set_aux_send_tap(bus, (source_type, source), mode))
 
     # --- EQ -----------------------------------------------------------------
 
     @mcp.tool(annotations=READ)
     async def get_eq(channel_type: EqTypeArg, channel: Annotated[int, Field(ge=1)]) -> dict[str, Any]:
         """チャンネルの 4 バンドパラメトリック EQ とハイパスフィルターの設定を返す。"""
-        return await run(lambda: ctl.get_eq(ctl.channel(channel_type, channel)))
+        return await run(api.get_eq((channel_type, channel)))
 
     @mcp.tool(annotations=WRITE)
     async def set_eq_band(
@@ -239,19 +230,15 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         confirm: ConfirmArg = False,
     ) -> dict[str, Any]:
         """EQ バンドを設定する。ブースト方向のゲイン変更はゆっくり行う。カットは即時。"""
-
-        def op() -> dict[str, Any]:
-            ch = ctl.channel(channel_type, channel)
-            return ctl.set_eq_band(ch, band, frequency_hz, q, gain_db, confirm)
-
-        return await run(op)
+        ch = (channel_type, channel)
+        return await run(api.set_eq_band(ch, band, frequency_hz=frequency_hz, q=q, gain_db=gain_db, confirm=confirm))
 
     @mcp.tool(annotations=WRITE)
     async def set_eq_bypass(
         channel_type: EqTypeArg, channel: Annotated[int, Field(ge=1)], bypass: bool
     ) -> dict[str, Any]:
         """EQ のバイパス (true で EQ オフ)。"""
-        return await run(lambda: ctl.set_eq_bypass(ctl.channel(channel_type, channel), bypass))
+        return await run(api.set_eq_bypass((channel_type, channel), bypass))
 
     @mcp.tool(annotations=WRITE)
     async def set_hpf(
@@ -262,7 +249,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         ] = None,
     ) -> dict[str, Any]:
         """ハイパスフィルターを設定する (低域カット)。"""
-        return await run(lambda: ctl.set_hpf(ctl.channel(channel_type, channel), frequency_hz))
+        return await run(api.set_hpf((channel_type, channel), frequency_hz))
 
     # --- meters -------------------------------------------------------------
 
@@ -272,20 +259,20 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         入力に信号が来ているか、クリップしていないか、コンプがどれだけ効いているかの確認に使う。
         input/line/player: pre_db (ゲイン後), post_db (EQ/ダイナミクス後), post_fader_db (出力),
         comp_reduction_db (コンプのゲインリダクション)。"""
-        return await run(ctl.get_meters)
+        return await run(api.get_meters())
 
     @mcp.tool(annotations=READ)
     async def get_spectrum() -> dict[str, Any]:
         """RTA (スペクトラムアナライザ) の最新値を 31 バンドにまとめて返す。対象はミキサー側で
         RTA に選択されているチャンネル (未選択ならマスター)。"""
-        return await run(ctl.get_spectrum)
+        return await run(api.get_spectrum())
 
     # --- graphic EQ -----------------------------------------------------------
 
     @mcp.tool(annotations=READ)
     async def get_graphic_eq(target: GeqTargetArg, aux: GeqAuxArg = None) -> dict[str, Any]:
         """AUX (モニター返し) またはマスターの 31 バンドグラフィック EQ (±15 dB) を返す。"""
-        return await run(lambda: ctl.get_graphic_eq(_geq_target(target, aux)))
+        return await run(api.get_geq(geq_target(target, aux)))
 
     @mcp.tool(annotations=WRITE)
     async def set_graphic_eq_band(
@@ -301,11 +288,11 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
     ) -> dict[str, Any]:
         """グラフィック EQ の 1 バンドを設定する。ハウリングするモニターの周波数を
         カットする時などに使う。カットは即時、ブーストはゆっくり行う。"""
-
-        def op() -> dict[str, Any]:
-            return ctl.set_graphic_eq_band(_geq_target(target, aux), gain_db, band, frequency_hz, side, confirm)
-
-        return await run(op)
+        if (band is None) == (frequency_hz is None):
+            raise ToolError(f"band (1〜{len(GEQ_FREQUENCIES)}) と frequency_hz のどちらか一方を指定してください")
+        if band is None:
+            band = nearest_geq_band(frequency_hz)
+        return await run(api.set_geq_band(geq_target(target, aux), band, gain_db, side=side, confirm=confirm))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def reset_graphic_eq(
@@ -318,22 +305,19 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
     ) -> dict[str, Any]:
         """グラフィック EQ をフラットに戻す (confirm=true が必要)。ブーストしていたバンドは即時に戻し、
         カットしていたバンドはゆっくり戻す。"""
-        return await run(lambda: ctl.reset_graphic_eq(_geq_target(target, aux), side, confirm))
+        return await run(api.reset_geq(geq_target(target, aux), side=side, confirm=confirm))
 
     @mcp.tool(annotations=WRITE)
     async def set_graphic_eq_bypass(target: GeqTargetArg, bypass: bool, aux: GeqAuxArg = None) -> dict[str, Any]:
         """グラフィック EQ のバイパス (true でオフ)。"""
-        return await run(lambda: ctl.set_graphic_eq_bypass(_geq_target(target, aux), bypass))
-
-    def _geq_target(target: str, aux: int | None):  # noqa: ANN202
-        return ctl.channel("master") if target == "master" else ctl.channel("aux", aux)
+        return await run(api.set_geq_bypass(geq_target(target, aux), bypass))
 
     # --- dynamics -----------------------------------------------------------
 
     @mcp.tool(annotations=READ)
     async def get_dynamics(channel_type: DynTypeArg, channel: Annotated[int, Field(ge=1)]) -> dict[str, Any]:
         """コンプレッサーとゲートの設定 (ミキサー内部の 0〜1 正規化値) を返す。"""
-        return await run(lambda: ctl.get_dynamics(ctl.channel(channel_type, channel)))
+        return await run(api.get_dynamics((channel_type, channel)))
 
     @mcp.tool(annotations=WRITE)
     async def set_compressor(
@@ -349,7 +333,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
     ) -> dict[str, Any]:
         """コンプレッサーを設定する。値はミキサー内部の正規化値 (0〜1)。get_dynamics で現在値を
         確認し、少しずつ変えること。gain/outgain を上げる変更はゆっくり行う。"""
-        params: dict[str, float] = {
+        params: dict[str, float | bool] = {
             k: v
             for k, v in {
                 "threshold": threshold,
@@ -362,8 +346,8 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
             if v is not None
         }
         if softknee is not None:
-            params["softknee"] = 1.0 if softknee else 0.0
-        return await run(lambda: ctl.set_compressor(ctl.channel(channel_type, channel), params))
+            params["softknee"] = softknee
+        return await run(api.set_compressor((channel_type, channel), **params))
 
     @mcp.tool(annotations=WRITE)
     async def set_gate(
@@ -379,7 +363,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         """ノイズゲートを設定する。値はミキサー内部の正規化値 (0〜1)。"""
         values = {"thresh": thresh, "depth": depth, "attack": attack, "hold": hold, "release": release}
         params = {k: v for k, v in values.items() if v is not None}
-        return await run(lambda: ctl.set_gate(ctl.channel(channel_type, channel), params, enabled))
+        return await run(api.set_gate((channel_type, channel), enabled=enabled, **params))
 
     @mcp.tool(annotations=WRITE)
     async def set_dynamics_bypass(
@@ -389,8 +373,7 @@ def build_server(settings: Settings, mixer: MixerClient | None = None) -> MCPSer
         bypass: bool,
     ) -> dict[str, Any]:
         """コンプレッサーまたはゲートをバイパス (true でオフ) する。"""
-        return await run(lambda: ctl.set_dynamics_bypass(ctl.channel(channel_type, channel), section, bypass))
+        return await run(api.set_dynamics_bypass((channel_type, channel), section, bypass))
 
-    mcp.mixer = mixer  # type: ignore[attr-defined]
-    mcp.controller = ctl  # type: ignore[attr-defined]
+    mcp.api = api  # type: ignore[attr-defined]
     return mcp

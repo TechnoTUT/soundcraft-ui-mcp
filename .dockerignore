@@ -1,6 +1,8 @@
 .git
 .venv
-mock
+soundcraft-api/.git
+soundcraft-api/mock
+soundcraft-api/tests
+soundcraft-api/scripts
 tests
-scripts
 **/__pycache__

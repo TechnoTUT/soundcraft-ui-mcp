@@ -9,7 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.3.0",
-    "websockets>=17.4",
+    "soundcraft-api",
 ]
 
 [project.scripts]
@@ -21,6 +21,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "soundcraft-api[server]",
     "soundcraft-ui-mock",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
@@ -28,8 +29,10 @@ dev = [
 ]
 
 [tool.uv.sources]
-# git submodule: TechnoTUT/soundcraft-ui-mock
-soundcraft-ui-mock = { path = "mock", editable = true }
+# git submodule: TechnoTUT/soundcraft-api
+soundcraft-api = { path = "soundcraft-api", editable = true }
+# soundcraft-api's own submodule: TechnoTUT/soundcraft-ui-mock (dev only)
+soundcraft-ui-mock = { path = "soundcraft-api/mock", editable = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -38,7 +41,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-extend-exclude = ["mock"]
+extend-exclude = ["soundcraft-api"]
 target-version = "py312"
 
 [tool.ruff.lint]

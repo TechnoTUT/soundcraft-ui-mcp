@@ -3,7 +3,7 @@ name: Build and push the container image
 # GitHub-hosted runner でビルドし、ghcr.io/technotut/soundcraft-ui-mcp に push する。
 # public リポジトリなので、TechnoTUT/Infra の self-hosted runner (k8s) は使わない。
 # PR ではビルドだけ行い、push しない。
-# mock (private submodule) は dev 依存でイメージに入れないので、submodule は取らない。
+# soundcraft-api (submodule) だけを取る。その中の mock (private) は dev 依存なのでイメージに入れない。
 on:
   workflow_dispatch:
   push:
@@ -24,6 +24,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check out the soundcraft-api submodule
+        run: git submodule update --init soundcraft-api
 
       - name: Log in to the Container registry
         if: github.event_name != 'pull_request'

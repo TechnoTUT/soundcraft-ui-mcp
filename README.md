@@ -3,21 +3,28 @@
 An MCP server that lets MCP clients such as Claude Code and Claude Desktop control a Soundcraft Ui12 digital mixer. It is likely to work with the Ui16 and Ui24R as well, but has only been tested on a Ui12.
 It is built for use during live DJ events, so any operation that raises a level always fades in slowly.
 
+The server does not connect to the mixer itself. Every tool makes one call to [soundcraft-api](https://github.com/TechnoTUT/soundcraft-api), which holds the only connection to the mixer and enforces the safety rules.
+
 ## Motivation
 
 - **Tune the venue by describing it.** Getting a room to sound right usually means someone who knows the mixer has to turn what people say ("the low end is boomy", "vocals get lost") into fader, EQ and dynamics moves. With this server, a person can describe what they hear and the AI adjusts the venue's sound for them.
 - **Close the loop with real-time analysis.** The server reads the mixer's frequency spectrum in real time, so the AI can analyze the sound itself. It can run an analyze → adjust → listen cycle over and over, which makes automatic optimization of the venue's sound possible.
 
-## Protocol
-
-The server talks to the mixer over its WebSocket protocol (`SETD^path^value`). This is a Python reimplementation of the protocol as worked out by [fmalcher/soundcraft-ui](https://github.com/fmalcher/soundcraft-ui).
-
 ## Setup
 
 ```bash
+git clone --recurse-submodules https://github.com/TechnoTUT/soundcraft-ui-mcp.git
+cd soundcraft-ui-mcp
 uv sync
-uv run scripts/smoke.py            # read-only connection check (default mixer: 192.168.12.22)
 ```
+
+soundcraft-api is included as a git submodule at `soundcraft-api/`. Start it before the MCP server (see its README):
+
+```bash
+uv run --directory soundcraft-api soundcraft-api     # http://127.0.0.1:8180
+```
+
+The MCP server finds the API through `SOUNDCRAFT_API_URL` (default `http://127.0.0.1:8180`) and `SOUNDCRAFT_API_TOKEN`.
 
 ### Claude Code
 
@@ -33,7 +40,7 @@ claude mcp add soundcraft -- uv --directory /path/to/soundcraft-ui-mcp run sound
     "soundcraft": {
       "command": "uv",
       "args": ["--directory", "/path/to/soundcraft-ui-mcp", "run", "soundcraft-ui-mcp"],
-      "env": { "MIXER_IP": "192.168.12.22" }
+      "env": { "SOUNDCRAFT_API_URL": "http://127.0.0.1:8180" }
     }
   }
 }
@@ -49,9 +56,11 @@ uv run soundcraft-ui-mcp --transport http --host 0.0.0.0 --no-auth
 
 - On localhost, no authentication is needed.
 - To listen on any other address, either set `MCP_AUTH_TOKEN` (clients then send an `Authorization: Bearer xxxx` header) or pass `--no-auth` (or set `MCP_HTTP_NO_AUTH=1`) to serve without authentication. With `--no-auth`, anyone on the same network can control the mixer, so the server logs a warning at startup. Setting both is refused.
-- `GET /healthz` reports whether the server is connected to the mixer.
+- `GET /healthz` reports whether the server can reach soundcraft-api and whether soundcraft-api is connected to the mixer.
 
 ## Safety
+
+soundcraft-api enforces these rules for every client.
 
 | Operation | Behavior |
 |---|---|
@@ -63,9 +72,9 @@ uv run soundcraft-ui-mcp --transport http --host 0.0.0.0 --no-auth
 - A fade up from -inf starts at `RAMP_FLOOR_DB` (-50 dB). Below -30 dB the level is practically inaudible, so that part of the fade runs 3x faster.
 - If someone moves the same control on the web UI or the mixer during a fade, the fade stops and the person's change wins.
 - `stop_fades` stops every running fade where it is.
-- Fades also stop if the connection to the mixer drops. The server reconnects automatically.
+- Fades also stop if the connection to the mixer drops. soundcraft-api reconnects automatically.
 
-Measured on a Ui12 with the default settings: -inf to -30 dB takes about 7 s, -inf to -20 dB about 17 s, and -inf to 0 dB about 37 s.
+Measured on a Ui12 with soundcraft-api's default settings: -inf to -30 dB takes about 7 s, -inf to -20 dB about 17 s, and -inf to 0 dB about 37 s.
 
 ## Tools
 
@@ -89,33 +98,24 @@ Measured on a Ui12 with the default settings: -inf to -30 dB takes about 7 s, -i
 
 | Variable | Default | Description |
 |---|---|---|
-| `MIXER_IP` | `192.168.12.22` | Mixer IP address |
+| `SOUNDCRAFT_API_URL` | `http://127.0.0.1:8180` | soundcraft-api URL |
+| `SOUNDCRAFT_API_TOKEN` | (none) | Bearer token for soundcraft-api |
 | `MCP_HTTP_HOST` / `MCP_HTTP_PORT` | `127.0.0.1` / `8000` | HTTP listen address and port |
 | `MCP_AUTH_TOKEN` | (none) | Bearer token for HTTP |
 | `MCP_HTTP_NO_AUTH` | (unset) | `1` serves HTTP without authentication on a non-localhost address (same as `--no-auth`) |
-| `MAX_FADER_DB` | `0` | Fader limit |
-| `MAX_AUX_SEND_DB` | `0` | AUX send limit |
-| `MAX_EQ_BOOST_DB` | `6` | EQ boost limit |
-| `RAISE_RATE_DB_PER_SEC` | `1` | Fade-up speed (dB/s) |
-| `RAMP_FLOOR_DB` | `-50` | Level a fade up from -inf starts at |
-| `QUIET_ZONE_DB` / `QUIET_ZONE_MULTIPLIER` | `-30` / `3` | Below this level, fade up faster by this factor |
-| `DYN_RAISE_RATE_PER_SEC` | `0.01` | Fade-up speed for compressor gain and outgain (internal units per second) |
+
+The mixer address and the safety limits are soundcraft-api settings.
 
 ## Mock mixer
 
-For development without hardware, use [soundcraft-ui-mock](https://github.com/TechnoTUT/soundcraft-ui-mock) (private). It is a WebSocket mock of the mixer with meters, shows/snapshots, the USB player and recorder. It is included as a git submodule at `mock/` and installed as a dev dependency:
+For development without hardware, run soundcraft-api against [soundcraft-ui-mock](https://github.com/TechnoTUT/soundcraft-ui-mock) (private), which is a submodule of soundcraft-api:
 
 ```bash
-git clone --recurse-submodules https://github.com/TechnoTUT/soundcraft-ui-mcp.git
-# or, in an existing clone:
-git submodule update --init
-
-uv sync
-uv run soundcraft-ui-mock                                   # ws://127.0.0.1:8080, synthetic Ui12 state
-MIXER_IP=127.0.0.1:8080 uv run soundcraft-ui-mcp            # point the MCP server at the mock
+git submodule update --init --recursive
+uv run soundcraft-ui-mock                                              # ws://127.0.0.1:8080
+MIXER_IP=127.0.0.1:8080 uv run --directory soundcraft-api soundcraft-api
+uv run soundcraft-ui-mcp
 ```
-
-See the mock's README for options (`--signal`, `--no-usb`, `--state`, `dump`, ...). `tests/test_mock_contract.py` checks that every state write and raw command this server may need is understood by the mock. To update the mock: `git -C mock pull`, then commit the new submodule revision.
 
 ## Development
 
@@ -124,3 +124,5 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 npx @modelcontextprotocol/inspector uv run soundcraft-ui-mcp
 ```
+
+The tests run soundcraft-api in-process in front of a fake mixer, so they need the submodules (`git submodule update --init --recursive`). To update soundcraft-api: `git -C soundcraft-api pull`, then commit the new submodule revision.
