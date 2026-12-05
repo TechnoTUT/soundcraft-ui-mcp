@@ -9,7 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.3.0",
-    "soundcraft-api",
+    "soundcraft-api[server]",
 ]
 
 [project.scripts]
@@ -21,7 +21,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "soundcraft-api[server]",
     "soundcraft-ui-mock",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

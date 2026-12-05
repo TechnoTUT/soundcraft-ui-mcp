@@ -829,7 +829,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
-    { name = "soundcraft-api" },
+    { name = "soundcraft-api", extra = ["server"] },
 ]
 
 [package.dev-dependencies]
@@ -837,14 +837,13 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
-    { name = "soundcraft-api", extra = ["server"] },
     { name = "soundcraft-ui-mock" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "mcp", specifier = ">=2.3.0" },
-    { name = "soundcraft-api", editable = "soundcraft-api" },
+    { name = "soundcraft-api", extras = ["server"], editable = "soundcraft-api" },
 ]
 
 [package.metadata.requires-dev]
@@ -852,7 +851,6 @@ dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
     { name = "ruff", specifier = ">=0.17.5" },
-    { name = "soundcraft-api", extras = ["server"], editable = "soundcraft-api" },
     { name = "soundcraft-ui-mock", editable = "soundcraft-api/mock" },
 ]
 

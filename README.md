@@ -18,13 +18,7 @@ cd soundcraft-ui-mcp
 uv sync
 ```
 
-soundcraft-api is included as a git submodule at `soundcraft-api/`. Start it before the MCP server (see its README):
-
-```bash
-uv run --directory soundcraft-api soundcraft-api     # http://127.0.0.1:8180
-```
-
-The MCP server finds the API through `SOUNDCRAFT_API_URL` (default `http://127.0.0.1:8180`) and `SOUNDCRAFT_API_TOKEN`.
+soundcraft-api is included as a git submodule at `soundcraft-api/`. The MCP server finds the API through `SOUNDCRAFT_API_URL` (default `http://127.0.0.1:8180`) and `SOUNDCRAFT_API_TOKEN`. If the URL is on this computer and nothing answers there, the MCP server starts soundcraft-api at startup and leaves it running for other clients (set `SOUNDCRAFT_API_AUTOSTART=0` to turn this off). The mixer address and the safety limits are then read from the MCP server's environment, such as `MIXER_IP`.
 
 ### Claude Code
 
@@ -100,11 +94,12 @@ Measured on a Ui12 with soundcraft-api's default settings: -inf to -30 dB takes 
 |---|---|---|
 | `SOUNDCRAFT_API_URL` | `http://127.0.0.1:8180` | soundcraft-api URL |
 | `SOUNDCRAFT_API_TOKEN` | (none) | Bearer token for soundcraft-api |
+| `SOUNDCRAFT_API_AUTOSTART` | (unset) | `0` stops the MCP server from starting soundcraft-api |
 | `MCP_HTTP_HOST` / `MCP_HTTP_PORT` | `127.0.0.1` / `8000` | HTTP listen address and port |
 | `MCP_AUTH_TOKEN` | (none) | Bearer token for HTTP |
 | `MCP_HTTP_NO_AUTH` | (unset) | `1` serves HTTP without authentication on a non-localhost address (same as `--no-auth`) |
 
-The mixer address and the safety limits are soundcraft-api settings.
+The mixer address and the safety limits are soundcraft-api settings. When the MCP server starts soundcraft-api, they are taken from its own environment.
 
 ## Mock mixer
 
@@ -113,8 +108,7 @@ For development without hardware, run soundcraft-api against [soundcraft-ui-mock
 ```bash
 git submodule update --init --recursive
 uv run soundcraft-ui-mock                                              # ws://127.0.0.1:8080
-MIXER_IP=127.0.0.1:8080 uv run --directory soundcraft-api soundcraft-api
-uv run soundcraft-ui-mcp
+MIXER_IP=127.0.0.1:8080 uv run soundcraft-ui-mcp                       # starts soundcraft-api against the mock
 ```
 
 ## Development

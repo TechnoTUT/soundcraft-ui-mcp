@@ -118,6 +118,13 @@ def main(argv: list[str] | None = None) -> None:
     if overrides:
         settings = settings.model_copy(update=overrides)
 
+    from soundcraft_api.autostart import AutostartError, ensure_server
+
+    try:
+        ensure_server(settings.api_url)  # start soundcraft-api on this computer if nothing answers
+    except AutostartError as exc:
+        logging.getLogger("soundcraft_ui_mcp").error("%s", exc)  # tools report the error when called
+
     if args.transport == "stdio":
         from .server import build_server
 
