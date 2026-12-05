@@ -15,7 +15,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="soundcraft-ui-mcp", description="Soundcraft Ui MCP server")
     p.add_argument("--transport", choices=["stdio", "http"], default="stdio")
-    p.add_argument("--mixer-ip", help="mixer IP address (env MIXER_IP)")
+    p.add_argument("--api-url", help="soundcraft-api URL (env SOUNDCRAFT_API_URL)")
     p.add_argument("--host", help="HTTP bind address (env MCP_HTTP_HOST)")
     p.add_argument("--port", type=int, help="HTTP port (env MCP_HTTP_PORT)")
     p.add_argument(
@@ -63,17 +63,27 @@ def build_http_app(settings: Settings):  # noqa: ANN201 - Starlette/ASGI app
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app = mcp.streamable_http_app(host=settings.http_host, transport_security=security)
 
-    return with_auth(app, settings.auth_token, health=lambda: {"ok": True, "mixer": mcp.mixer.status})
+    async def health() -> dict:
+        try:
+            api = await mcp.api.healthz()
+        except Exception as exc:  # noqa: BLE001 - report any failure to reach the API
+            return {"ok": False, "api": mcp.api.url, "error": str(exc)}
+        return {"ok": bool(api.get("ok")), "api": mcp.api.url, "mixer": api.get("mixer")}
+
+    return with_auth(app, settings.auth_token, health=health)
 
 
 def with_auth(app, token: str | None, health):  # noqa: ANN001, ANN201 - ASGI app
-    """Wrap an ASGI app: ``/healthz`` is always open; with a token, every other request needs it."""
+    """Wrap an ASGI app: ``/healthz`` is always open; with a token, every other request needs it.
+
+    ``health`` is an async callable returning the ``/healthz`` body.
+    """
     from starlette.responses import JSONResponse
 
     async def asgi(scope, receive, send):  # noqa: ANN001, ANN202
         if scope["type"] == "http":
             if scope.get("path", "") == "/healthz":
-                await JSONResponse(health())(scope, receive, send)
+                await JSONResponse(await health())(scope, receive, send)
                 return
             if token:
                 headers = dict(scope.get("headers") or [])
@@ -93,11 +103,12 @@ def main(argv: list[str] | None = None) -> None:
         stream=sys.stderr,  # stdout is reserved for the stdio transport
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per API call is too noisy
     settings = Settings.from_env()
     overrides = {
         k: v
         for k, v in {
-            "mixer_ip": args.mixer_ip,
+            "api_url": args.api_url,
             "http_host": args.host,
             "http_port": args.port,
             "http_no_auth": True if args.no_auth else None,
@@ -106,6 +117,13 @@ def main(argv: list[str] | None = None) -> None:
     }
     if overrides:
         settings = settings.model_copy(update=overrides)
+
+    from soundcraft_api.autostart import AutostartError, ensure_server
+
+    try:
+        ensure_server(settings.api_url)  # start soundcraft-api on this computer if nothing answers
+    except AutostartError as exc:
+        logging.getLogger("soundcraft_ui_mcp").error("%s", exc)  # tools report the error when called
 
     if args.transport == "stdio":
         from .server import build_server

@@ -46,17 +46,21 @@ async def call(app, path="/mcp", headers=()):
     return start["status"], body
 
 
+async def health():
+    return {"ok": True}
+
+
 async def inner(scope, receive, send):
     await send({"type": "http.response.start", "status": 200, "headers": []})
     await send({"type": "http.response.body", "body": b"inner"})
 
 
 async def test_without_token_requests_pass_through():
-    assert await call(with_auth(inner, None, health=dict)) == (200, b"inner")
+    assert await call(with_auth(inner, None, health=health)) == (200, b"inner")
 
 
 async def test_with_token():
-    app = with_auth(inner, "secret", health=lambda: {"ok": True})
+    app = with_auth(inner, "secret", health=health)
     assert (await call(app))[0] == 401
     assert (await call(app, headers=[(b"authorization", b"Bearer wrong")]))[0] == 401
     assert await call(app, headers=[(b"authorization", b"Bearer secret")]) == (200, b"inner")

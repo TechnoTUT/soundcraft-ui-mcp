@@ -1,10 +1,11 @@
 # Streamable HTTP で動かすためのイメージ。
-# mock (private submodule) は dev 依存なので、--no-dev で入れない。
+# soundcraft-api (submodule) はクライアントとして入れる。その中の mock は dev 依存なので入れない。
 FROM ghcr.io/astral-sh/uv:0.9.7-python3.12-trixie-slim AS build
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=0
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+COPY soundcraft-api ./soundcraft-api
+RUN uv sync --frozen --no-dev --no-editable --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
 
